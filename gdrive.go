@@ -10,7 +10,6 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
-	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -70,7 +69,7 @@ func (g *GDrive) Start() {
 	for {
 		select {
 		case <-t.C:
-			if g.shouldRemove() {
+			if g.shouldRemove(g.ctx) {
 				t.Reset(time.Second)
 			} else {
 				t.Reset(time.Minute)
@@ -84,7 +83,7 @@ func (g *GDrive) Start() {
 func (g *GDrive) Init() error {
 	folderName := g.getFolderName(g.config.RemoteFolderRoot)
 	files, err := g.driveService.Files.List().
-		Q(fmt.Sprintf("mimeType = 'application/vnd.google-apps.folder' and name = '%s'", folderName)).
+		Q(fmt.Sprintf("mimeType = 'application/vnd.google-apps.folder' and name = '%s'", escapeDriveQuery(folderName))).
 		Do()
 	if err != nil {
 		return err
@@ -133,7 +132,7 @@ func (g *GDrive) StoreFile(ctx context.Context, fileInsertInfo *FileInsertInfo) 
 	// check if file exist in local
 	localPath := g.localFullPath(fileInsertInfo.Filepath)
 	_, err := os.Stat(localPath)
-	if err != nil && !os.IsNotExist(err) && !fileInsertInfo.Replace {
+	if err == nil && !fileInsertInfo.Replace {
 		return ErrFileExist
 	}
 
@@ -156,8 +155,10 @@ func (g *GDrive) StoreFile(ctx context.Context, fileInsertInfo *FileInsertInfo) 
 	}
 
 	if g.dao != nil {
-		g.dao.InsertOrUpdate(ctx, &FileInfo{FileID: res.Id, LastAccess: time.Now(), Filepath: fileInsertInfo.Filepath,
-			Size: int64(len(fileInsertInfo.FileBytes)), MimeType: res.MimeType})
+		if err := g.dao.InsertOrUpdate(ctx, &FileInfo{FileID: res.Id, LastAccess: time.Now(), Filepath: fileInsertInfo.Filepath,
+			Size: int64(len(fileInsertInfo.FileBytes)), MimeType: res.MimeType}); err != nil {
+			return err
+		}
 	}
 
 	return nil
@@ -168,13 +169,18 @@ func (g *GDrive) TouchFile(ctx context.Context, filePathName string) error {
 	_, err := os.Stat(localPath)
 	if err == nil {
 		if g.dao != nil {
-			g.dao.Touch(ctx, filePathName, time.Now())
+			if err := g.dao.Touch(ctx, filePathName, time.Now()); err != nil {
+				return err
+			}
 		}
 		return nil
 	}
+	if !os.IsNotExist(err) {
+		return err
+	}
 	files, err := g.driveService.Files.List().
 		Q(fmt.Sprintf("name ='%s' and '%s' in parents and trashed = false",
-			g.convertToGDrive(filePathName), g.parentFolderID)).
+			escapeDriveQuery(g.convertToGDrive(filePathName)), g.parentFolderID)).
 		Do()
 	if err != nil {
 		return err
@@ -186,6 +192,7 @@ func (g *GDrive) TouchFile(ctx context.Context, filePathName string) error {
 	if err != nil {
 		return err
 	}
+	defer resp.Body.Close()
 	b, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return err
@@ -195,8 +202,10 @@ func (g *GDrive) TouchFile(ctx context.Context, filePathName string) error {
 		return err
 	}
 	if g.dao != nil {
-		g.dao.InsertOrUpdate(ctx, &FileInfo{FileID: files.Files[0].Id, LastAccess: time.Now(), Filepath: filePathName,
-			Size: int64(len(b)), MimeType: files.Files[0].MimeType})
+		if err := g.dao.InsertOrUpdate(ctx, &FileInfo{FileID: files.Files[0].Id, LastAccess: time.Now(), Filepath: filePathName,
+			Size: int64(len(b)), MimeType: files.Files[0].MimeType}); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -205,6 +214,10 @@ func (g *GDrive) UploadAll(ctx context.Context) error {
 	chanLimit := make(chan struct{}, 10)
 	wg := &sync.WaitGroup{}
 	filepath.Walk(g.config.LocalFolderRoot, func(path string, info fs.FileInfo, err error) error {
+		if err != nil {
+			logrus.WithError(err).Error("error walking directory in upload all")
+			return nil
+		}
 		if info.IsDir() {
 			return nil
 		}
@@ -221,6 +234,7 @@ func (g *GDrive) UploadAll(ctx context.Context) error {
 				logrus.WithError(err).Error("unable to open file in upload all")
 				return
 			}
+			defer f.Close()
 			b, err := io.ReadAll(f)
 			if err != nil {
 				logrus.WithError(err).Error("unable to read byte of the file in upload all")
@@ -230,9 +244,12 @@ func (g *GDrive) UploadAll(ctx context.Context) error {
 			res, err := g.uploadToCloud(ctx, rel, reader, false)
 			if err != nil {
 				logrus.WithError(err).Error("unable to store to google drive in upload all")
+				return
 			}
 			if g.dao != nil {
-				g.dao.InsertOrUpdate(ctx, &FileInfo{FileID: res.Id, LastAccess: time.Now(), Filepath: rel, Size: int64(len(b)), MimeType: res.MimeType})
+				if err := g.dao.InsertOrUpdate(ctx, &FileInfo{FileID: res.Id, LastAccess: time.Now(), Filepath: rel, Size: int64(len(b)), MimeType: res.MimeType}); err != nil {
+					logrus.WithError(err).Error("unable to insert or update dao in upload all")
+				}
 			}
 		}(wg, chanLimit)
 		return nil
@@ -262,7 +279,7 @@ func (g *GDrive) getFileInCloud(ctx context.Context, filepathName string) *drive
 	remoteName := g.convertToGDrive(filepathName)
 	files, err := g.driveService.Files.List().
 		Q(fmt.Sprintf("name ='%s' and '%s' in parents and mimeType != 'application/vnd.google-apps.folder' and trashed = false",
-			remoteName, g.parentFolderID)).
+			escapeDriveQuery(remoteName), g.parentFolderID)).
 		Do()
 	if err != nil {
 		return nil
@@ -300,7 +317,7 @@ func (g *GDrive) localFileExist(filePathName string) bool {
 }
 
 func (g *GDrive) localFullPath(pathName string) string {
-	return path.Join(g.config.LocalFolderRoot, pathName)
+	return filepath.Join(g.config.LocalFolderRoot, pathName)
 }
 
 func (g *GDrive) getFolderName(name string) string {
@@ -311,16 +328,20 @@ func (g *GDrive) convertToGDrive(path string) string {
 	return strings.ReplaceAll(path, "/", "#")
 }
 
-func (g *GDrive) shouldRemove() bool {
+func escapeDriveQuery(s string) string {
+	return strings.ReplaceAll(s, "'", `\'`)
+}
+
+func (g *GDrive) shouldRemove(ctx context.Context) bool {
 	if g.dao != nil {
-		total, err := g.dao.TotalSize(g.ctx)
+		total, err := g.dao.TotalSize(ctx)
 		if err != nil {
 			logrus.WithError(err).Error("unable to get total size from dao")
 			return false
 		}
 		if total > g.config.TotalMaxSize {
 			logrus.WithField("total", total).WithField("maxSize", g.config.TotalMaxSize).Debug("total size exceeded")
-			list, err := g.dao.QueryOldest(g.ctx, 10)
+			list, err := g.dao.QueryOldest(ctx, 10)
 			if err != nil {
 				logrus.WithError(err).Error("unable to query older from dao")
 				return false
@@ -336,14 +357,16 @@ func (g *GDrive) shouldRemove() bool {
 				}
 			}
 			for _, rem := range toRemove {
-				err := g.dao.Delete(g.ctx, rem.Filepath)
+				err := g.dao.Delete(ctx, rem.Filepath)
 				if err != nil {
 					logrus.WithError(err).Error("unable to remove from dao")
 					return false
 				}
-				err = os.Remove(g.localFullPath(rem.Filepath))
-				if err != nil {
-					logrus.WithError(err).Error("unable to remove file")
+				if err = os.Remove(g.localFullPath(rem.Filepath)); err != nil {
+					logrus.WithError(err).Error("unable to remove file; re-inserting into dao to maintain consistency")
+					if insertErr := g.dao.InsertOrUpdate(ctx, &rem); insertErr != nil {
+						logrus.WithError(insertErr).Error("unable to re-insert into dao after failed file removal")
+					}
 					return false
 				}
 			}
