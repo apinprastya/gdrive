@@ -25,8 +25,9 @@ func (s *GDriveTestSuite) SetupSuite() {
 	credentialFile := os.Getenv("CREDENTIAL_JSON")
 	tokenFile := os.Getenv("TOKEN_JSON")
 
-	s.Require().NotEmpty(credentialFile)
-	s.Require().NotEmpty(tokenFile)
+	if credentialFile == "" || tokenFile == "" {
+		s.T().Skip("CREDENTIAL_JSON and TOKEN_JSON env vars must be set to run integration tests")
+	}
 
 	s.localFolder = path.Join(os.TempDir(), "gdrive")
 	s.remoteFolder = "roottest"
@@ -158,7 +159,7 @@ func (s *GDriveTestSuite) TestWorker() {
 	s.Require().NoError(err)
 	s.Require().Equal(total, totalDao)
 
-	instance.shouldRemove()
+	instance.shouldRemove(context.TODO())
 	totalDao, err = memoryDao.TotalSize(context.TODO())
 	s.Require().NoError(err)
 	s.Require().True(totalDao < maxSize)
@@ -166,7 +167,7 @@ func (s *GDriveTestSuite) TestWorker() {
 	fileExist := instance.localFileExist(paths[0])
 	s.Require().False(fileExist)
 
-	instance.shouldRemove()
+	instance.shouldRemove(context.TODO())
 	oldTotalDao := totalDao
 	totalDao, err = memoryDao.TotalSize(context.TODO())
 	s.Require().NoError(err)
@@ -181,7 +182,7 @@ func (s *GDriveTestSuite) TestWorker() {
 	fileExist = instance.localFileExist(paths[1])
 	s.Require().True(fileExist)
 
-	instance.shouldRemove()
+	instance.shouldRemove(context.TODO())
 	totalDao, err = memoryDao.TotalSize(context.TODO())
 	s.Require().NoError(err)
 	s.Require().True(totalDao < maxSize)
